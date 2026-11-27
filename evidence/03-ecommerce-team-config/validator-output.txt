@@ -1,0 +1,2 @@
+validator output from team config solution
+OK
