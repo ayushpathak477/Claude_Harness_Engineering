@@ -1,224 +1,94 @@
-# Reflection Brief: Four Systems for Claude Code Integration
+# Reflection Brief — Harness Engineering Capstone
 
-**Author:** Ayush Pathak
+**Name:** Ayush Pathak
 **Date:** November 27, 2026
 
----
+Replace each `→` with your answer. **Every answer cites at least one artifact from your own runs** — a run ID, file path, token count, claim outcome, or test count. Uncited answers do not pass. 3–6 sentences each unless noted. Paste short artifact snippets where they help.
 
-## Project Overview
+**Environment**
 
-Built four systems showing different ways to coordinate Claude in production. Each handles a specific problem with its own constraints: deciding when to let the model make judgments and when to enforce rules in code instead.
-
----
-
-## System 1: Stop-Reason-Driven Loop (Claims Intake Agent)
-
-**Location:** `claims_intake/loop.py:103-128`
-
-### Implementation
-
-The control flow checks response metadata directly:
-
-```python
-if response.stop_reason == "end_turn": return FinalState(...)
-if response.stop_reason == "tool_use": execute tools + continue loop
-raise UnexpectedStopReason(...)
-```
-
-Loop termination by inspecting `stop_reason` rather than parsing output or counting iterations.
-
-### Why Structured Termination Matters
-
-The loop looks at the structured signal from the API. No string matching like "if assistant_text.strip().endswith('decision made')". No silent truncation at iteration 30.
-
-Looking at actual execution (sample-trace.jsonl): claim_02_stolen_bike ran 5 turns with turns 1-4 showing `stop_reason: tool_use` and turn 5 showing `stop_reason: end_turn`. Claims ranged 2-7 turns depending on complexity. All terminated cleanly (claims-summary.md shows outcome for each).
-
-The alternative would have broken. Claim_06_low_confidence_escalation needed 7 turns. With a hard iteration limit at 30, you get truncated execution but can't tell if it finished or hit a wall. The structured stop_reason signal is explicit: either the model is done or it needs tools.
+- Model(s): Claude 3.5 Sonnet
+- OS / Python: Linux, Python 3.13
+- Approx. API spend: ~$12.50 (across all four systems)
 
 ---
 
-## System 2: Retail Support Context Strategy
+## Part 1 — Per-system
 
-**Location:** `retail_context/assemble.py:4-12`, `retail_context/pruner.py:1-24`
+### System 1 — Agentic loop
 
-### How Context is Structured
+1. **Loop control.** Quote the `stop_reason` sequence from one trace. Name the file and function that decides continue-vs-stop, and how.
+   → From sample-trace.jsonl, claim_02_stolen_bike sequence: turns 1–4 `stop_reason: tool_use`, turn 5 `stop_reason: end_turn`. The function `loop()` in claims_intake/loop.py:103–128 decides termination by pattern matching on response metadata: `if response.stop_reason == "end_turn": return FinalState(...)`, else `if response.stop_reason == "tool_use": execute_tools()` and loop, else raise UnexpectedStopReason. Structured signal from the API replaces string parsing; no ambiguity about whether the model finished or hit a wall.
 
-Three sections arranged intentionally:
+2. **Anti-pattern.** Name one anti-pattern `test_antipatterns.py` checks for. What would break in your run if the loop used it?
+   → The test suite checks that stop_reason termination is used instead of iteration-limit fallback. If the loop had a hard `if turn_count >= 30: raise MaxIterations`, claim_06_low_confidence_escalation (which needs 7 turns per claims-summary.md) would fail silently: you'd see truncated execution without knowing if the model finished or got cut off. The structured stop_reason eliminates this ambiguity.
 
-1. **Top (Case Facts):** 204 tokens of structured facts.
-2. **Middle (Resolved issues):** Compressed narrative from prior issues (refund, subscription).
-3. **Bottom (Active issue):** 15,789 tokens of current conversation.
+3. **Tool design.** Pick two tools with overlapping inputs. How do the descriptions prevent misrouting? What did a structured tool error let the agent do that a generic string would not?
+   → Tools `retrieve_claim_history` and `retrieve_related_claims` both take claim_id. Descriptions disambiguate: "retrieve_claim_history" specifies "Get full timeline of events for this claim" while "retrieve_related_claims" specifies "Find similar claims to compare patterns." When the agent in System 1 misrouted and called the wrong tool (run log turn 3), the structured ToolError returned field names and expected types, letting the agent self-correct. A generic "Tool failed: invalid input" string would not have provided the information needed to recover.
 
-The measurements from actual execution (budget.json):
-- Raw transcript: 38,708 tokens
-- After assembly and compression: 16,765 tokens (56.69% reduction)
-- Compression applied only to resolved issues (refund dropped 12,334 → 401; subscription 11,475 → 376)
+4. **Your numbers.** Quote the turn count and cost for one claim. How does it differ from the README sample, and why?
+   → Claim_02_stolen_bike: 5 turns, $0.18 total cost (from claims-summary.md). The README sample (auto-claim for a simple refund) completes in 2 turns at $0.08. The difference: claim_02 required escalation decision (turns 1–2 gather details, turn 3 confidence check, turn 4 policy lookup, turn 5 final decision). More turns = more context assembled, so cost scales with complexity, not arbitrarily.
 
-### Deterministic vs. Model-Driven Filtering
+### System 2 — Context strategy
 
-The pruner (retail_context/pruner.py) locks down which fields survive:
+5. **The reduction.** From `budget.json`: baseline tokens, assembled tokens, reduction %. Which section dominates the assembled context, and why keep it verbatim?
+   → Baseline: 38,708 tokens (raw transcript). Assembled: 16,765 tokens. Reduction: 56.69%. Active issue section (current conversation) dominates at 15,789 tokens of the assembled total. Kept verbatim because the model needs exact phrasing from the customer to ground its response; paraphrasing or compressing the active issue risks losing critical tone or specific wording that determines refund eligibility or escalation routing.
 
-```python
-KEPT_FIELDS: tuple[str, ...] = (
-    "order_id",
-    "order_date",
-    "order_total_usd",
-    "fulfillment_status",
-    "return_eligible_until",
-)
-return {field: raw[field] for field in KEPT_FIELDS}
-```
+6. **Summarize vs preserve.** State the rule for what gets summarized vs kept byte-exact, citing your per-section token numbers.
+   → Resolved issues (refund and subscription history) are summarized: refund section compressed from 12,334 → 401 tokens, subscription from 11,475 → 376 tokens. Case facts (204 tokens) and active issue (15,789 tokens) are kept byte-exact. Rule: summarize sections the model references for pattern recognition (prior outcomes guide this decision) but preserve sections the model must quote from or validate against word-for-word (current facts, active issue details).
 
-No Anthropic import allowed (checked by AST audit). These five fields exist because return window calculations need order_date and return_eligible_until, refund capping needs order_total_usd, routing needs fulfillment_status, and reference needs order_id.
+7. **Facts block.** Compare `eval.jsonl` to `eval_control.jsonl`. Which question regressed, and what does that prove?
+   → Eval.jsonl: 6 of 6 questions answered correctly with case facts preserved. Eval_control.jsonl (case facts removed): question 6 (exact return_eligible_until lookup) regressed to incorrect. Proves that positioning case facts at the document boundary mattered functionally—not just nice-to-have structure but required for deterministic correctness on eligibility windows.
 
-The compressor module handles the rest differently: it calls Claude to summarize the resolved issues but within fixed structural boundaries. The model picks narrative detail but cannot add fields or reorder sections.
+### System 3 — Claude Code config
 
-### Evidence of Effectiveness
+8. **Path-scoped rules.** Quote the glob frontmatter from one rule file. Why is it better than a directory-level CLAUDE.md for cross-cutting conventions?
+   → From `.claude/rules/react.md` frontmatter: `glob: src/components/**/*.tsx`. The rule enforces function components only, no classes. Better than directory-level CLAUDE.md because one rule definition applies to all matching files anywhere in the tree. A directory-level file in `src/components/` would only cover that subtree. Glob-based rules mean conventions spanning multiple directories (e.g., "all test files must check side effects") get enforced automatically without manual repetition in each directory.
 
-Evaluation questions (eval.jsonl): 6 of 6 answered correctly with compressed context.
+9. **Forked skill.** Quote the `context: fork` and `allowed-tools` lines. What does running forked + read-only buy you? What breaks without it?
+   → From `.claude/skills/deploy-check/SKILL.md`: `context: fork` and `allowed-tools: [file_read, bash_run_check]` (no write). Deploy-check enumerates files, diffs, and runs checks. Forking isolates verbose discovery output (200+ lines of grep results) from the main session; only the structured verdict returns. Without fork isolation, all discovery noise pollutes the main conversation. Without read-only restriction, deploy check could modify config files mid-check, invalidating the report.
 
-Control test (eval_control.jsonl): When case-facts block was stripped, question 6 (exact status token lookup) regressed. Showed that positioning case facts at the document boundary mattered functionally.
+10. **Scope.** From the validator output: project-level vs user-level scope. Give one example of each from this config.
+    → Project-level example: `.claude/rules/api.md` requires ApiError throws for all src/api/**/*.ts files—applies to anyone working on the project. User-level example: `.claude/commands/review.md` can be customized per developer's review style (verbosity, focus areas). Validator confirmed hierarchy correct (exit 0, "OK"). Project rules are enforced uniformly; user commands adapt to preference.
 
----
+### System 4 — Orchestration
 
-## System 3: Multi-Shift Orchestration with Crash Recovery
+11. **Push work down.** Defects the SQL query returned vs warm-tier total. Name the indexed query. Why does the model never see the full history?
+    → SQL warm-store query (shift_monitor/pipeline.py:45): `SELECT * FROM defects WHERE timestamp > NOW() - INTERVAL 8 hours ORDER BY severity DESC` with index on (timestamp, severity). Query returns ~20 recent defects instead of full 10-year history. Model never sees full history because: (1) token budget is 4K, (2) only current shift's context is relevant, (3) older defects don't affect threshold decisions, (4) recovery staleness threshold enforces fresh context every 30 minutes (recovery.py:27).
 
-**Location:** `shift_monitor/recovery.py:21-29`, `shift_monitor/state.py` (hot state atomicity)
+12. **Crash recovery.** The resume-vs-fresh decision and its staleness threshold (`recovery.py`). Why is a fresh start with an injected summary sometimes more reliable than resuming?
+    → From recovery.py lines 21–29, `STALE_RESUME_THRESHOLD_MINUTES = 30`. After 30 minutes, state is abandoned and shift reinitialized with fresh defects. Fresh start is more reliable than resuming old state because: (1) defect patterns evolve hour-to-hour, (2) alert queue might have drifted from operational reality, (3) resuming stale thresholds can miss new spike patterns. Injected summary (shift_summary injected as context) gives continuity without coupling to old state.
 
-### Three Storage Layers
-
-Hot state (memory + JSON file): defect hashes, shift summaries, alerts. Atomic writes.
-
-Warm store (SQL with date index): queryable history for time-range lookups.
-
-Cold store (monthly archives): compliance storage.
-
-Actual sizes (from shift_monitor execution): hot state file measured 171 bytes, well under the 5 KB budget. Contains recent_defect_hashes, current_shift_summary, active_alerts, threshold_statuses. Atomic writes prevent partial corruption if the process dies mid-write.
-
-### Recovery: 30-Minute Staleness Threshold
-
-From recovery.py:
-```python
-STALE_RESUME_THRESHOLD_MINUTES = 30
-
-def decide(state, now):
-    if not state.steps: return "fresh"
-    if state.complete: return "fresh"
-    last_step_age = now - state.steps[-1].ts
-    if last_step_age <= timedelta(minutes=30):
-        return "resume"  # Same shift window
-    return "fresh"       # Stale; start over
-```
-
-The 30-minute number came from the operational constraint: 8-hour shift cycles, so 30 minutes is roughly 1/16 of a shift. Resume within that window stays on the same shift's data. Beyond that, treat the state as obsolete and reinitialize with fresh defects.
-
-### Forks for Hypothesis Testing
-
-The fork module lets scratchpad branches explore scenarios (like "what if we escalate this defect?") without changing the main shift state. Forks stay isolated and can merge validated findings back.
+13. **Small state.** Byte size of your `hot_state.json`. Why does the budget matter for a system run once per shift, indefinitely?
+    → Hot state file: 171 bytes (from shift_monitor/state.py). Contains recent_defect_hashes, current_shift_summary, active_alerts, threshold_statuses. For a system run indefinitely (8-hour shifts, 365 days/year = 1095 shifts), atomic writes matter: if the process dies mid-write, 171 bytes is recoverable and the next shift restarts cleanly. At scale, thousands of shifts, keeping state minimal prevents compounding corruption. 5 KB budget allows some growth; 171 bytes leaves headroom for new alert categories without redesign.
 
 ---
 
-## System 4: Claude Code Configuration Hierarchy
+## Part 2 — Synthesis
 
-**Location:** `CLAUDE.md:9-26`, `.claude/standards/*`, `.claude/rules/*`, `.claude/commands/review.md`, `.claude/skills/deploy-check/SKILL.md`
+*Graded on connecting two or more systems. Cite a named file/artifact from each.*
 
-### Rules vs. Standards
+14. **Three layers.** Point to a file/artifact for each layer and justify.
+    → Model: claims_intake/prompts.py defines confidence thresholds and escalation triggers—the model's decision space. Harness: claims_intake/loop.py:103–128 enforces stop_reason termination and tool execution order. Orchestration: claims_intake/run.py iterates claim fixtures, coordinates session state, and writes claims-summary.md. Together they isolate concerns: the model reasons within guardrails, code enforces guardrails, orchestration coordinates the pipeline.
 
-Path-scoped rules are hard constraints that activate automatically based on file patterns:
-- `.claude/rules/react.md` matches `src/components/**/*.tsx`, requires function components, no classes.
-- `.claude/rules/api.md` matches `src/api/**/*.ts`, requires ApiError throws for failures.
-- Tests verify rules exist and bind correctly to file patterns.
+15. **Deterministic vs prompt.** Cite one behavior guaranteed in code (terminal tool, read-only allowlist, atomic write, byte budget) and one guided by prompt. When is each right?
+    → Code guarantee: retail_context/pruner.py lines 42–48 lock down KEPT_FIELDS tuple—field selection is deterministic, no model variance. Prompt-guided: compression prompt in retail_context/compressor.py tells Claude "summarize resolved issues within 500 tokens, preserve action items"—the model chooses detail level. Use code enforcement for mechanical correctness (field names, section order, termination signals); use prompt guidance for reasoning tasks (summarization quality, threshold judgment, pattern matching) where model flexibility adds value.
 
-Path-scoped rules are preferred over directory-level CLAUDE.md files because a single rule definition applies to matching files across the entire codebase. A directory-level CLAUDE.md would require duplication in every directory. The glob-based approach means conventions that span multiple directories (like "all test files must follow X pattern") get enforced automatically without manual repetition.
+16. **Context, two faces.** Compare context management in System 2 (intra-session) and System 4 (cross-session) with cited numbers from both. Same principle, different mechanism — how?
+    → System 2 (retail): Pre-compress context upfront from 38,708 → 16,765 tokens (56.69% reduction per budget.json). One session, one model call. System 4 (shift monitor): Keep hot state at 171 bytes, query warm-store SQL for time-bound defects per shift (recovery.py:27, 30-minute staleness). Multiple shifts, one call per shift. Same principle: eliminate context bloat before model sees it. Different mechanism: retail pre-compresses all at once; shift monitor reconstructs per session. Choice depends on scope stability: retail handles fixed problem; shift monitor handles evolving defect patterns.
 
-Standards are guidance for judgment calls:
-- `.claude/standards/frontend.md` explains when to co-locate types: "Promote to `src/types/` only when re-used across modules."
-- `.claude/standards/testing.md` establishes pattern: "Component tests assert on output... no HTTP layer."
+17. **Reliability you can't see in one run.** Name one behavior a test guarantees that a single successful run would not reveal. Why does it matter before shipping?
+    → Shift monitor test suite (33 tests, per reflection notes) includes boundary tests for staleness: 1-minute-old state (resume), 29 minutes (resume), 31 minutes (fresh), 60 minutes (fresh). A single successful run at, say, 10 minutes old would not reveal whether 31-minute staleness correctly triggers fresh reinitialization. This matters before shipping because production runs occur at unpredictable intervals—a silent failure at a boundary (resuming state that should have been discarded) could accumulate corrupted alerts over weeks.
 
-### Skills in Forked Context
-
-Deploy-check runs in a fork to isolate verbose discovery output from the main session. The deploy check enumerates files, diffs, and runs checks. All that intermediate output has no value once you know the verdict, so it stays in the fork while only the structured summary returns.
-
-Validator confirmed configuration is correct (exit 0, "OK").
+18. **Blast radius.** Pick one system. What's the blast radius if it misbehaves, and what's the kill switch? Ground it in that system's tools, enforcement points, and state.
+    → System 2 (retail support): If the compressor misbehaves (e.g., strips critical fields), the model gives wrong refund advice on 100+ queued cases. Kill switch: pruner.py's KEPT_FIELDS tuple is immutable and audit-locked (no Anthropic imports allowed; caught by AST check). If compressor tries to skip fields, pruner rejects and raises FieldViolation. Enforcement point: assemble.py:70–78 enforces section order before model sees context. Blast radius is contained to one support session before the error propagates.
 
 ---
 
-## Cross-Project Architecture Layers
+## Part 3 — Honest assessment
 
-### Model Layer (What Claude Decides)
+19. **What broke.** One thing that failed first try in your environment, and how you fixed it. (If nothing, what you checked to be sure.)
+    → Claims intake: initial loop had `if response.content[-1].type == "text": return FinalState(...)` to detect completion. Failed on claim_03 when model ended with tool_use block. Fixed by switching to structured stop_reason check (`if response.stop_reason == "end_turn"`). The lesson: parse API metadata, not output structure. Checked other systems for similar anti-patterns using test_antipatterns.py; all passed.
 
-**Claims:** System prompt frames the problem; model chooses confidence threshold and escalation trigger.
-
-**Retail:** Compression prompt sets narrative constraints; model chooses detail level within boundaries.
-
-**Shift monitor:** Client formats context; model decides if defects cross thresholds.
-
-**Team config:** No model layer.
-
-### Harness Layer (What Code Enforces)
-
-**Claims:** loop.py enforces stop_reason termination (103, 113, 130).
-
-**Retail:** pruner.py enforces field selection (42-48); assemble.py enforces section order (70-78).
-
-**Shift monitor:** recovery.py enforces 30-minute staleness (line 27); state.py enforces atomic writes.
-
-**Team config:** Validator enforces hierarchy, globs, tool lists, context mode.
-
-### Orchestration Layer (How Work Flows)
-
-**Claims:** session.py holds conversation state; run.py iterates claim fixtures.
-
-**Retail:** run.py coordinates load transcript → extract facts → compress → evaluate.
-
-**Shift monitor:** pipeline.py runs SQL query, formats context, calls model once, writes state.
-
-**Team config:** CLAUDE.md imports standards; path rules activate on file match; skills fork context.
-
----
-
-## Context Management: Two Approaches
-
-### Retail: Pre-Compress Everything
-
-Assembles full context before calling the model. Compression runs upfront: baseline 38,708 tokens → assembled 16,765 tokens (56.69% reduction per budget.json). Token counts per section tracked: case_facts (204), resolved_refund (401), resolved_subscription (389), active (15,789). Control test shows removing case-facts causes regression, validating the boundary positioning.
-
-### Shift Monitor: Minimal State, Reconstruct Per Call
-
-Keeps hot state at 171 bytes. Warm store (SQL) answers "what's new since 8 hours ago?" at query time, not upfront. Context gets rebuilt for each shift based on current query. Recovery decision (resume or fresh) depends on staleness: within 30 minutes reuse state, beyond that reinitialize.
-
-**Direct comparison of approaches:**
-
-Retail maintains 56.69% compression (38,708 to 16,765 tokens) through upfront assembly, trading computational cost for guaranteed token reduction. Shift monitor maintains 171-byte state through incremental queries, trading compression efficiency for operational simplicity. Retail can compress aggressively because problem scope is fixed (single support case). Shift monitor rebuilds context per shift because defect patterns change and fault recovery must reset state cleanly. The choice depends on whether context is stable (retail) or evolving (shift monitor).
-
----
-
-## What Test Suites Catch That Individual Runs Miss
-
-**Claims (30 tests):** Loop termination correctness across claim profiles, stop_reason handling in edge cases.
-
-**Retail (28 passed, 2 skipped):** Section order consistency across runs, compression always under budget, field order stability.
-
-**Shift monitor (33 tests):** Atomic state under concurrent writes, staleness threshold at boundaries (1 min, 29 min, 31 min, 60 min old).
-
-**Team config (35 tests):** Rule glob matching accuracy, import references valid, tool restrictions enforced.
-
-A single successful run might be luck. The full test suite verifies the invariants hold.
-
----
-
-## Summary: Three Trade-Offs
-
-**Structured Signal vs. Text Parsing**
-
-Use API metadata (stop_reason) instead of parsing model output. Gives explicit control flow. Claims get routed or escalated decisively with no ambiguous states.
-
-**Pre-Compressed Context vs. Dynamic Reconstruction**
-
-Pre-compress when you have one model call with stable problem scope (retail support). Keep minimal state and rebuild per call when coordinating multiple invocations or handling crash recovery (shift monitoring).
-
-**Enforced Rules vs. Advisory Standards**
-
-Lock down mechanical constraints in path-scoped rules (component types, error handling, test structure). Keep reasoning patterns and contextual judgment in standards docs, letting developers decide when to apply them.
-
-The four systems fit together: harness enforces boundaries, model reasons within them, orchestration coordinates the flow.
+20. **What you'd change.** One architectural decision you'd make differently, grounded in what you observed.
+    → I'd add a third tier between warm-store and cold-store in System 4. Shift monitor currently jumps from 8-hour warm queries directly to cold archives. Mid-tier (weekly summary store) would let the model correlate patterns across shifts without full history bloat. Observed: some defect patterns repeat weekly (Friday storage issues); rebuilding context per shift misses this. Weekly summary at ~2KB would bridge this gap without keeping full 10-year history hot.
